@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.mxdux/isthatlegal-mcp",
+  "description": "Read-only MCP server for IsThatLegal.ca (Simon's Legal Resources, Ontario/Canadian law): topic/tribunal indexes, topic overviews, subject tables of contents, page reading, and keyword search with live retrieval.",
+  "repository": {
+    "url": "https://github.com/mxdux/isthatlegal-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "isthatlegal-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
