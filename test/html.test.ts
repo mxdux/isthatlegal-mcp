@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { parseDocument } from 'htmlparser2';
 import {
+  canliiUrlForNeutralCitation,
   cleanText,
   extractMarkdownSection,
   extractSidebar,
   findTocSection,
+  linkifyCanliiCitations,
   normalizeForMatch,
   parsePageHtml,
   publicPageUrl,
@@ -132,6 +134,26 @@ describe('parsePageHtml on saved IsThatLegal.ca fixtures', () => {
     expect(page.markdown).toContain('> [37] There is a fine line');
     expect(page.markdown).not.toContain('No ads, no AI');
     expect(page.plainText).toContain('Vavilov at para. 85');
+    // Plain-text neutral citations are linked to their CanLII decisions,
+    // extending the link over the case name when it directly precedes one.
+    expect(page.markdown).toContain(
+      '[Canadian National Railway Company v. Canada (Attorney General), 2024 FC 1667](https://www.canlii.org/en/ca/fc/doc/2024/2024fc1667/2024fc1667.html)',
+    );
+    expect(page.markdown).toContain(
+      '[Maritime Broadcasting System Limited v. Canadian Media Guild, 2014 FCA 59](https://www.canlii.org/en/ca/fca/doc/2014/2014fca59/2014fca59.html)',
+    );
+    expect(page.markdown).toContain(
+      '[Touri c. Canada (Défense nationale), 2026 CAF 58](https://www.canlii.org/en/ca/fca/doc/2026/2026fca58/2026fca58.html)',
+    );
+    expect(page.markdown).toContain(
+      '[2001 SCC 35](https://www.canlii.org/en/ca/scc/doc/2001/2001scc35/2001scc35.html)',
+    );
+    expect(page.markdown).toContain(
+      '[Canadian Recording Industry Association v. Society of Composers, Authors and Music Publishers of Canada, 2010 FCA 322](https://www.canlii.org/en/ca/fca/doc/2010/2010fca322/2010fca322.html)',
+    );
+    // No unlinked neutral citation is left behind in prose.
+    const withoutCanliiLinks = page.markdown.replace(/\[[^\]]*\]\(https:\/\/www\.canlii\.org[^)]*\)/g, '');
+    expect(withoutCanliiLinks).not.toMatch(/\b(?:19|20)\d\d (?:SCC|FCA|CAF|FC) \d+\b/);
   });
 });
 
@@ -409,5 +431,104 @@ describe('miscellaneous parsing helpers', () => {
   it('cleans whitespace and normalizes search text', () => {
     expect(cleanText('  a\u00a0b\u200b  c \n d ')).toBe('a b c d');
     expect(normalizeForMatch('  Défamation—Duty-of-Care! ')).toBe('defamation duty of care');
+  });
+});
+
+describe('CanLII linkification', () => {
+  it('builds canonical CanLII URLs from neutral citations', () => {
+    expect(canliiUrlForNeutralCitation('2019', 'SCC', '65')).toBe(
+      'https://www.canlii.org/en/ca/scc/doc/2019/2019scc65/2019scc65.html',
+    );
+    expect(canliiUrlForNeutralCitation('2025', 'ONCA', '1')).toBe(
+      'https://www.canlii.org/en/on/onca/doc/2025/2025onca1/2025onca1.html',
+    );
+    expect(canliiUrlForNeutralCitation('2024', 'ONSC', '1608')).toBe(
+      'https://www.canlii.org/en/on/onsc/doc/2024/2024onsc1608/2024onsc1608.html',
+    );
+    expect(canliiUrlForNeutralCitation('2020', 'ABQB', '137')).toBe(
+      'https://www.canlii.org/en/ab/abqb/doc/2020/2020abqb137/2020abqb137.html',
+    );
+    expect(canliiUrlForNeutralCitation('2023', 'QCCA', '45')).toBe(
+      'https://www.canlii.org/en/qc/qcca/doc/2023/2023qcca45/2023qcca45.html',
+    );
+    // French Federal Court of Appeal citations map to the FCA document.
+    expect(canliiUrlForNeutralCitation('2026', 'CAF', '58')).toBe(
+      'https://www.canlii.org/en/ca/fca/doc/2026/2026fca58/2026fca58.html',
+    );
+    // Leading zeros in the decision number are normalized away.
+    expect(canliiUrlForNeutralCitation('2020', 'SCC', '01')).toBe(
+      'https://www.canlii.org/en/ca/scc/doc/2020/2020scc1/2020scc1.html',
+    );
+    expect(canliiUrlForNeutralCitation('2020', 'XYZ', '1')).toBeNull();
+    expect(canliiUrlForNeutralCitation('999', 'SCC', '1')).toBeNull();
+    expect(canliiUrlForNeutralCitation('2020', 'SCC', 'abc')).toBeNull();
+  });
+
+  it('links a bare neutral citation token in prose', () => {
+    expect(linkifyCanliiCitations('See Vavilov, 2019 SCC 65 at para. 1.')).toBe(
+      'See Vavilov, [2019 SCC 65](https://www.canlii.org/en/ca/scc/doc/2019/2019scc65/2019scc65.html) at para. 1.',
+    );
+    expect(linkifyCanliiCitations('Therrien (Re), 2001 SCC 35, [2001] 2 S.C.R. 3 at para. 88')).toBe(
+      'Therrien (Re), [2001 SCC 35](https://www.canlii.org/en/ca/scc/doc/2001/2001scc35/2001scc35.html), [2001] 2 S.C.R. 3 at para. 88',
+    );
+  });
+
+  it('escapes brackets in bracketed-year citations used as link labels', () => {
+    expect(linkifyCanliiCitations('See [2019] SCC 65 for the standard.')).toBe(
+      'See [\\[2019\\] SCC 65](https://www.canlii.org/en/ca/scc/doc/2019/2019scc65/2019scc65.html) for the standard.',
+    );
+  });
+
+  it('extends the link over a directly preceding case name', () => {
+    expect(
+      linkifyCanliiCitations(
+        'Tribunals must be impartial: Maritime Broadcasting System Limited v. Canadian Media Guild, 2014 FCA 59 at para. 50.',
+      ),
+    ).toBe(
+      'Tribunals must be impartial: [Maritime Broadcasting System Limited v. Canadian Media Guild, 2014 FCA 59](https://www.canlii.org/en/ca/fca/doc/2014/2014fca59/2014fca59.html) at para. 50.',
+    );
+    // Without a clause delimiter, only the citation token is linked (no prose is swallowed).
+    expect(
+      linkifyCanliiCitations('Cases cited include You v. Canada (Attorney General), 2025 FCA 44; see also Bala, 2020 SCC 9.'),
+    ).toBe(
+      'Cases cited include You v. Canada (Attorney General), [2025 FCA 44](https://www.canlii.org/en/ca/fca/doc/2025/2025fca44/2025fca44.html); see also Bala, [2020 SCC 9](https://www.canlii.org/en/ca/scc/doc/2020/2020scc9/2020scc9.html).',
+    );
+  });
+
+  it('does not linkify look-alike non-citations', () => {
+    const untouched = [
+      'The 2025 ONCA budget was tabled.',
+      'A 2025 onca 1 lowercase court code.',
+      'SCC 65 was decided in 2019.',
+      'Transportation Appeal Tribunal of Canada Act, S.C. 2001, c. 29.',
+      'Employment Standards Act, 2000, SO 2000 c 41.',
+      'Vavilov at para. 85 (no neutral citation given).',
+    ];
+    for (const text of untouched) {
+      expect(linkifyCanliiCitations(text), text).toBe(text);
+    }
+  });
+
+  it('linkifies rendered page text but never inside existing links or code', () => {
+    const md = render(`
+      <p><b>Boyer v. Callidus Capital Corporation</b>, 2025 ONCA 1 discusses wrongful dismissal.</p>
+      <p>Already linked: <a href="https://www.canlii.org/en/ca/scc/doc/2019/2019scc65/2019scc65.html">2019 SCC 65</a> and
+      <a href="https://example.com/case">2024 FC 1667 (other source)</a>.</p>
+      <p>Code: <code>2014 FCA 59</code>.</p>
+      <p>Legacy short domain: <a href="https://canlii.ca/t/abc123">[2020] SCC 9</a>.</p>
+    `);
+    // Bold name is a separate node, so only the citation token is linked.
+    expect(md).toContain(
+      '**Boyer v. Callidus Capital Corporation**, [2025 ONCA 1](https://www.canlii.org/en/on/onca/doc/2025/2025onca1/2025onca1.html)',
+    );
+    // Existing CanLII link is preserved exactly once (no nested/duplicate link).
+    expect(md).toContain('[2019 SCC 65](https://www.canlii.org/en/ca/scc/doc/2019/2019scc65/2019scc65.html)');
+    expect(md).not.toContain('[[2019 SCC 65]');
+    // A non-CanLII author link wins over linkification.
+    expect(md).toContain('[2024 FC 1667 (other source)](https://example.com/case)');
+    // Code spans are left literal.
+    expect(md).toContain('`2014 FCA 59`');
+    // Legacy canlii.ca links are canonicalized to www.canlii.org.
+    expect(md).toContain('[\\[2020\\] SCC 9](https://www.canlii.org/t/abc123)');
   });
 });

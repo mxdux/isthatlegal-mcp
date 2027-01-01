@@ -52,6 +52,7 @@ export interface ParsedPage {
 interface RenderContext {
   publicBaseUrl: string;
   pageName: string;
+  inLink?: boolean;
 }
 
 const PRIVATE_HOSTS = new Set(['isthatlegal.ca', 'www.isthatlegal.ca']);
@@ -222,6 +223,91 @@ function escapeLinkLabel(label: string): string {
   return label.replace(/\\/g, '\\\\').replace(/\[/g, '\\[').replace(/\]/g, '\\]');
 }
 
+/**
+ * CanLII decision URLs are deterministic for modern neutral citations:
+ * https://www.canlii.org/en/{jurisdiction}/{court}/doc/{year}/{year}{court}{number}/{year}{court}{number}.html
+ * (e.g. 2019 SCC 65 -> /en/ca/scc/doc/2019/2019scc65/2019scc65.html).
+ * The French Federal Court of Appeal citation "CAF" maps to the FCA document.
+ */
+const CANLII_JURISDICTION_BY_COURT: Record<string, string> = {
+  SCC: 'ca', FCA: 'ca', CAF: 'ca', FC: 'ca', TCC: 'ca', CMAC: 'ca',
+  ONCA: 'on', ONSC: 'on', ONCJ: 'on',
+  BCCA: 'bc', BCSC: 'bc', BCPC: 'bc',
+  ABCA: 'ab', ABKB: 'ab', ABQB: 'ab', ABPC: 'ab',
+  MBCA: 'mb', MBKB: 'mb', MBQB: 'mb', MBPC: 'mb',
+  NBCA: 'nb', NBKB: 'nb', NBQB: 'nb', NBPC: 'nb',
+  NSCA: 'ns', NSSC: 'ns', NSPC: 'ns',
+  SKCA: 'sk', SKKB: 'sk', SKQB: 'sk', SKPC: 'sk',
+  QCCA: 'qc', QCCS: 'qc', QCCQ: 'qc',
+  PEICA: 'pe', PEISC: 'pe',
+  NLCA: 'nl', NLTD: 'nl', NLPC: 'nl',
+  YKCA: 'yt', YKSC: 'yt',
+  NUCA: 'nu', NUJ: 'nu',
+};
+
+export function canliiUrlForNeutralCitation(year: string, court: string, number: string): string | null {
+  const courtCode = court.trim().toUpperCase();
+  const jurisdiction = CANLII_JURISDICTION_BY_COURT[courtCode];
+  if (!jurisdiction) return null;
+  if (!/^(?:19|20)\d\d$/.test(year) || !/^\d{1,6}$/.test(number)) return null;
+  const courtSlug = courtCode === 'CAF' ? 'fca' : courtCode.toLowerCase();
+  const normalizedNumber = number.replace(/^0+(?=\d)/, '');
+  const documentId = `${year}${courtSlug}${normalizedNumber}`;
+  return `https://www.canlii.org/en/${jurisdiction}/${courtSlug}/doc/${year}/${documentId}/${documentId}.html`;
+}
+
+const CANLII_COURT_CODES = Object.keys(CANLII_JURISDICTION_BY_COURT).sort((a, b) => b.length - a.length).join('|');
+const NEUTRAL_CITATION_SOURCE = `(?<![\\w[])\\[?((?:19|20)\\d\\d)\\]?\\s+(${CANLII_COURT_CODES})\\s+(\\d{1,6})\\b`;
+// A case-style name ("X v. Y" / "X c. Y") immediately before ", <citation>",
+// starting after a clause delimiter. The name charset deliberately excludes
+// ':' ';' and quotes so the match cannot swallow preceding prose.
+const CASE_NAME_TAIL_RE =
+  /([:;]\s+|["“‘]\s*|\(\s*|,\s+see also\s+|,\s+see\s+)([A-Z][A-Za-zÀ-ÖØ-öø-ÿ0-9'’&.,()\- ]*)(,\s*)$/;
+
+function isCaseNameBeforeCitation(name: string): boolean {
+  if (name.length < 8 || name.length > 150) return false;
+  if (!/\sv\.?\s|\sc\.\s/.test(name)) return false;
+  if (/\s(at|para\.?|paragraph|p\.|pp\.)\s/i.test(name)) return false;
+  return true;
+}
+
+/**
+ * Links neutral court citations (and, when it directly precedes one in the
+ * same text run, the case name) to their canonical CanLII decision page.
+ * Purely textual/deterministic: no network lookups, and citations without a
+ * neutral citation are left untouched rather than guessed.
+ */
+export function linkifyCanliiCitations(text: string): string {
+  if (!text || !/\d{4}/.test(text)) return text;
+  const citationRe = new RegExp(NEUTRAL_CITATION_SOURCE, 'g');
+  let result = '';
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = citationRe.exec(text)) !== null) {
+    const url = canliiUrlForNeutralCitation(match[1], match[2], match[3]);
+    if (!url) continue;
+    const citationEnd = match.index + match[0].length;
+    let linkStart = match.index;
+
+    const tail = text.slice(0, match.index);
+    const nameMatch = CASE_NAME_TAIL_RE.exec(tail);
+    if (nameMatch) {
+      const candidateStart = nameMatch.index + nameMatch[1].length;
+      const candidateName = nameMatch[2];
+      if (candidateStart >= cursor && isCaseNameBeforeCitation(candidateName)) {
+        linkStart = candidateStart;
+      }
+    }
+
+    const label = text.slice(linkStart, citationEnd);
+    result += `${text.slice(cursor, linkStart)}[${escapeLinkLabel(label)}](${url})`;
+    cursor = citationEnd;
+    citationRe.lastIndex = citationEnd;
+  }
+  result += text.slice(cursor);
+  return result;
+}
+
 function resolveLink(href: string, ctx: RenderContext): string | null {
   const raw = href.trim();
   if (!raw) return null;
@@ -234,6 +320,11 @@ function resolveLink(href: string, ctx: RenderContext): string | null {
       const publicUrl = new URL(ctx.publicBaseUrl);
       url.protocol = publicUrl.protocol;
       url.host = publicUrl.host;
+    }
+    // Canonicalize legacy CanLII short-domain links to www.canlii.org.
+    if (['canlii.org', 'www.canlii.org', 'canlii.ca', 'www.canlii.ca'].includes(url.hostname.toLowerCase())) {
+      url.protocol = 'https:';
+      url.host = 'www.canlii.org';
     }
     return url.toString().replace(/\(/g, '%28').replace(/\)/g, '%29');
   } catch {
@@ -342,10 +433,13 @@ function renderList(node: Element, ctx: RenderContext, ordered: boolean): string
 
 function renderNode(node: AnyNode, ctx: RenderContext): string {
   if (isText(node)) {
-    return node.data
+    const normalized = node.data
       .replace(/\u00a0/g, ' ')
       .replace(/[\u200b-\u200d\ufeff]/g, '')
       .replace(/[ \t\r\n\f]+/g, ' ');
+    // Link neutral court citations to CanLII, except inside an existing link
+    // (code/pre content never reaches this branch: it renders from textContent).
+    return ctx.inLink ? normalized : linkifyCanliiCitations(normalized);
   }
   if (!isTag(node)) return '';
 
@@ -364,7 +458,7 @@ function renderNode(node: AnyNode, ctx: RenderContext): string {
 
   if (tag === 'a') {
     const href = getAttr(node, 'href').trim();
-    const label = renderInline(node.children, ctx);
+    const label = renderInline(node.children, { ...ctx, inLink: true });
     if (!label) return '';
     if (!href || href.startsWith('#')) return label;
     const url = resolveLink(href, ctx);
